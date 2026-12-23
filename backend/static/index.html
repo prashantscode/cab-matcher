@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cab-matcher live map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+    #map { height: 100%; }
+    #panel {
+      position: absolute; z-index: 1000; top: 10px; right: 10px;
+      background: #fff; padding: 10px 14px; border-radius: 8px;
+      box-shadow: 0 1px 6px rgba(0, 0, 0, 0.3); font-size: 14px; min-width: 220px;
+    }
+    #panel small { color: #555; }
+    #nearest { white-space: pre-line; margin-top: 6px; font-family: ui-monospace, monospace; }
+    #status { color: #b00020; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="panel">
+    <strong>cab-matcher</strong><br>
+    Drivers on screen: <span id="count">0</span><br>
+    Last refresh: <span id="ms">-</span> ms<br>
+    <small>Click the map to place a rider. The 3 nearest drivers turn green.</small>
+    <div id="nearest"></div>
+    <div id="status"></div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // 1. The map: Leaflet stitches square picture "tiles" from OpenStreetMap together.
+    const map = L.map("map").setView([22.7196, 75.8577], 13);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors",
+    }).addTo(map);
+
+    // 2. What the page remembers between refreshes.
+    const markers = new Map();   // driver_id -> its dot on the map
+    let rider = null;            // the rider's pin (after you click)
+    let riderLines = [];         // lines from the rider to the 3 nearest drivers
+    const BLUE = "#1f6feb";
+    const GREEN = "#1a7f37";
+
+    const $ = (id) => document.getElementById(id);
+
+    // How far is it from the map's center to its corner? That is the search radius.
+    function radiusKm() {
+      const km = map.getCenter().distanceTo(map.getBounds().getNorthEast()) / 1000;
+      return Math.min(Math.max(km, 0.1), 50);   // the API accepts 0 < radius <= 50
+    }
+
+    // 3. Ask the API which drivers are near the middle of the screen, then update the dots.
+    async function refreshDrivers() {
+      const c = map.getCenter();
+      const url = `/drivers?lat=${c.lat}&lon=${c.lng}&radius_km=${radiusKm().toFixed(2)}&limit=500`;
+      const started = performance.now();
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`GET /drivers returned ${res.status}`);
+      const data = await res.json();
+
+      const seen = new Set();
+      for (const d of data.drivers) {
+        seen.add(d.driver_id);
+        const pos = [d.lat, d.lon];
+        const dot = markers.get(d.driver_id);
+        if (dot) {
+          dot.setLatLng(pos);                      // reuse the dot, just move it
+        } else {
+          const fresh = L.circleMarker(pos, { radius: 5, color: BLUE, weight: 1, fillOpacity: 0.8 });
+          fresh.bindTooltip(d.driver_id);
+          fresh.addTo(map);
+          markers.set(d.driver_id, fresh);
+        }
+      }
+      for (const [id, dot] of markers) {           // drivers that left the screen
+        if (!seen.has(id)) {
+          map.removeLayer(dot);
+          markers.delete(id);
+        }
+      }
+      $("count").textContent = data.count;
+      $("ms").textContent = Math.round(performance.now() - started);
+    }
+
+    // 4. Ask the API for the 3 nearest drivers to the rider, then color them and draw lines.
+    async function refreshNearest() {
+      if (!rider) return;
+      const p = rider.getLatLng();
+      const res = await fetch(`/nearest?lat=${p.lat}&lon=${p.lng}&k=3`);
+      if (!res.ok) throw new Error(`GET /nearest returned ${res.status}`);
+      const data = await res.json();
+
+      riderLines.forEach((line) => map.removeLayer(line));
+      riderLines = [];
+      const winners = new Set(data.drivers.map((d) => d.driver_id));
+      for (const [id, dot] of markers) {
+        const isWinner = winners.has(id);
+        dot.setStyle({ color: isWinner ? GREEN : BLUE, radius: isWinner ? 8 : 5 });
+        if (isWinner) {
+          riderLines.push(L.polyline([p, dot.getLatLng()], { color: GREEN, weight: 2 }).addTo(map));
+        }
+      }
+      $("nearest").textContent = data.drivers.map((d) => `${d.driver_id}  ${d.distance_km} km`).join("\n");
+    }
+
+    // 5. Clicking places (or moves) the rider.
+    map.on("click", (e) => {
+      if (rider) {
+        rider.setLatLng(e.latlng);
+      } else {
+        rider = L.marker(e.latlng, { draggable: true }).addTo(map);
+        rider.on("dragend", () => refreshNearest().catch(showError));
+      }
+      refreshNearest().catch(showError);
+    });
+
+    function showError(err) {
+      $("status").textContent = err.message;
+    }
+
+    // 6. Refresh once a second. We start the next round only after the last one finished,
+    //    so slow replies never pile up.
+    async function tick() {
+      try {
+        await refreshDrivers();
+        await refreshNearest();
+        $("status").textContent = "";
+      } catch (err) {
+        showError(err);
+      }
+      setTimeout(tick, 1000);
+    }
+    tick();
+  </script>
+</body>
+</html>

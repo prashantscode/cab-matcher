@@ -47,3 +47,13 @@ def nearest(lat, lon, k, start_radius_km=1.0, max_radius_km=MAX_RADIUS_KM):
         if len(res) == k or radius >= max_radius_km:
             return [(member, float(dist)) for member, dist in res]
         radius *= 2
+        
+def within_radius(lat, lon, radius_km, limit):
+    """Drivers inside a circle, nearest first, as (driver_id, lat, lon). Used by the map."""
+    res = r.geosearch(
+        KEY, longitude=lon, latitude=lat,
+        radius=radius_km, unit="km",
+        sort="ASC", count=limit, withcoord=True,
+    )
+    # With WITHCOORD, redis-py gives [member, (lon, lat)] for each driver.
+    return [(member, coord[1], coord[0]) for member, coord in res]        

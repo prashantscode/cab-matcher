@@ -13,6 +13,7 @@ against the brute-force baseline.
 | 3 | `day3_redis.py`, `test_day3.py`, `profile_redis.py`, `latency_check.py` | Redis GEOSEARCH (geohash in a sorted set) and latency profiling |
 | 4 | `backend/` | FastAPI backend with validation, tests and latency measurement |
 | 5 | `backend/loadtest.py` | Load test: throughput and p50/p95/p99 vs. concurrency, Little's Law check |
+| 6 | `backend/static/index.html`, `backend/simulate.py` | Live Leaflet map with moving simulated drivers and click-to-match |
 
 ## Results
 
@@ -60,6 +61,12 @@ A later run on the same laptop was about half as fast (1 worker: 50 -> 25
 req/s) with no code change, so absolute numbers drift ~2x and only large
 effects are trustworthy. The client, API and Redis all share one machine.
 
+### Live map
+
+About 300 simulated drivers; the page refreshes once a second. One refresh
+(API call, parsing, and moving ~300 dots) showed about 83-85 ms in my browser.
+That is a demo reading, not an API benchmark.
+
 ## API
 
 | Method | Path | What it does |
@@ -68,7 +75,9 @@ effects are trustworthy. The client, API and Redis all share one machine.
 | PUT | `/drivers/{driver_id}/location` | Create or move a driver |
 | GET | `/drivers/{driver_id}` | Where is this driver? |
 | DELETE | `/drivers/{driver_id}` | Driver goes offline |
+| GET | `/drivers?lat=..&lon=..&radius_km=..&limit=..` | Drivers inside a circle, nearest first (used by the map) |
 | GET | `/nearest?lat=..&lon=..&k=5` | The k nearest drivers to a rider |
+| GET | `/map/` | The live map page |
 
 Interactive docs are served at `/docs` when the server is running.
 
@@ -118,6 +127,19 @@ python loadtest.py
 It takes about 80 seconds. For fair numbers, close other apps and plug in the
 laptop.
 
+Day 6, the live map. Clear old data first, then run the server and the simulator
+in two terminals:
+
+```
+redis-cli del drivers
+cd backend
+python -m uvicorn api:app --reload
+python simulate.py 300
+```
+
+Then open http://127.0.0.1:8000/map/ and click the map to place a rider. Stop
+the simulator with Ctrl+C and it removes its own drivers.
+
 ## What I learned so far
 
 - A fast answer is only useful if it is correct, so every stage is compared
@@ -133,9 +155,12 @@ laptop.
   my measured latencies closely once throughput had flattened.
 - Benchmarks on a laptop drift. Repeat runs, report ranges, and only trust
   differences larger than the noise.
+- Never send everything to the browser. The map asks for a circle around the
+  screen and gets at most 500 drivers, so response size stays bounded.
+- Polling is simple but costs requests even when nothing changed: each open map
+  makes 2 requests per second.
 
 ## Roadmap
 
-- Day 6: a Leaflet map showing live, moving drivers
 - Day 7: the same page rebuilt in React
 - ETA-based matching and an LLM booking agent

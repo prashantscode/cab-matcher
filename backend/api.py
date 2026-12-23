@@ -1,9 +1,11 @@
 import time
+from pathlib import Path
 from typing import Annotated, List
 
 import redis
-from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi import FastAPI, HTTPException, Path as PathParam, Query, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import store
@@ -12,11 +14,11 @@ LAT_LIMIT = 85.05112878   # Redis geo can't store latitudes beyond this
 
 app = FastAPI(
     title="cab-matcher",
-    version="0.1.0",
+    version="0.2.0",
     description="Find the nearest drivers to a rider.",
 )
 
-DriverId = Annotated[str, Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
+DriverId = Annotated[str, PathParam(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 
 
 class Location(BaseModel):
@@ -39,6 +41,17 @@ class NearestResponse(BaseModel):
     k: int
     found: int
     drivers: List[NearbyDriver]
+
+
+class MapDriver(BaseModel):
+    driver_id: str
+    lat: float
+    lon: float
+
+
+class DriversResponse(BaseModel):
+    count: int
+    drivers: List[MapDriver]
 
 
 @app.middleware("http")
@@ -67,6 +80,18 @@ def update_location(driver_id: DriverId, loc: Location):
     return DriverLocation(driver_id=driver_id, lat=loc.lat, lon=loc.lon)
 
 
+@app.get("/drivers", response_model=DriversResponse)
+def drivers_in_circle(
+    lat: Annotated[float, Query(ge=-LAT_LIMIT, le=LAT_LIMIT)],
+    lon: Annotated[float, Query(ge=-180, le=180)],
+    radius_km: Annotated[float, Query(gt=0, le=50)] = 3.0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 300,
+):
+    rows = store.within_radius(lat, lon, radius_km, limit)
+    drivers = [MapDriver(driver_id=m, lat=la, lon=lo) for m, la, lo in rows]
+    return DriversResponse(count=len(drivers), drivers=drivers)
+
+
 @app.get("/drivers/{driver_id}", response_model=DriverLocation)
 def get_driver(driver_id: DriverId):
     pos = store.get_location(driver_id)
@@ -91,3 +116,8 @@ def nearest(
     results = store.nearest(lat, lon, k)
     drivers = [NearbyDriver(driver_id=m, distance_km=round(d, 3)) for m, d in results]
     return NearestResponse(lat=lat, lon=lon, k=k, found=len(drivers), drivers=drivers)
+
+
+# The map page lives in backend/static/ and is served by this same server at /map/.
+# Same address as the API, so the browser needs no special permission (CORS).
+app.mount("/map", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="map")
