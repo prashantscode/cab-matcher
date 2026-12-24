@@ -14,6 +14,7 @@ against the brute-force baseline.
 | 4 | `backend/` | FastAPI backend with validation, tests and latency measurement |
 | 5 | `backend/loadtest.py` | Load test: throughput and p50/p95/p99 vs. concurrency, Little's Law check |
 | 6 | `backend/static/index.html`, `backend/simulate.py` | Live Leaflet map with moving simulated drivers and click-to-match |
+| 7 | `frontend/`, CORS in `backend/api.py` | React + Vite + react-leaflet frontend that polls the API; CORS allowlist |
 
 ## Results
 
@@ -64,8 +65,10 @@ effects are trustworthy. The client, API and Redis all share one machine.
 ### Live map
 
 About 300 simulated drivers; the page refreshes once a second. One refresh
-(API call, parsing, and moving ~300 dots) showed about 83-85 ms in my browser.
-That is a demo reading, not an API benchmark.
+(API call, parsing, and moving ~300 dots) showed about 83-85 ms in my browser
+on Day 6 and about 184 ms on Day 7 with the React app, the API, Redis and the
+simulator all running on one laptop. These are demo readings, not API
+benchmarks, and the two are not a fair comparison.
 
 ## API
 
@@ -77,9 +80,13 @@ That is a demo reading, not an API benchmark.
 | DELETE | `/drivers/{driver_id}` | Driver goes offline |
 | GET | `/drivers?lat=..&lon=..&radius_km=..&limit=..` | Drivers inside a circle, nearest first (used by the map) |
 | GET | `/nearest?lat=..&lon=..&k=5` | The k nearest drivers to a rider |
-| GET | `/map/` | The live map page |
+| GET | `/map/` | The Day 6 plain-HTML live map |
 
 Interactive docs are served at `/docs` when the server is running.
+
+CORS: the API allows browser pages from `http://localhost:5173` and
+`http://127.0.0.1:5173` (the Vite dev server) for GET, PUT and DELETE. Edit
+`ALLOWED_ORIGINS` in `backend/api.py` to change it.
 
 ## Run it
 
@@ -140,6 +147,33 @@ python simulate.py 300
 Then open http://127.0.0.1:8000/map/ and click the map to place a rider. Stop
 the simulator with Ctrl+C and it removes its own drivers.
 
+Day 7, the React frontend. Run Redis, the API and the simulator as above, then
+in a fourth terminal:
+
+```
+cd frontend
+npm install
+npm run dev
+```
+
+Open http://localhost:5173 and click the map to place a rider (drag the pin to
+move it). The 3 nearest drivers turn green and are listed in the panel.
+
+Tests:
+
+```
+cd backend && python -m pytest -q     # 33 tests
+cd frontend && npm test               # 4 tests
+```
+
+Windows note: if `npm run dev` fails with an "Application Control policy has
+blocked this file" error for `rolldown-binding...node`, install the WebAssembly
+fallback, using the same version that `npm ls rolldown` shows:
+
+```
+npm install -D @rolldown/binding-wasm32-wasi@<version> --force
+```
+
 ## What I learned so far
 
 - A fast answer is only useful if it is correct, so every stage is compared
@@ -159,8 +193,14 @@ the simulator with Ctrl+C and it removes its own drivers.
   screen and gets at most 500 drivers, so response size stays bounded.
 - Polling is simple but costs requests even when nothing changed: each open map
   makes 2 requests per second.
+- In React, state lives in one parent (`App`) and children display it through
+  props. A `useEffect` that starts a polling loop must clean it up, and a
+  stable `key` on each marker lets React move dots instead of rebuilding them.
+- CORS is enforced by the browser, not the server. A page on one origin can
+  only read an API on another if the API names that origin, so the API uses an
+  allowlist instead of `*`.
 
 ## Roadmap
 
-- Day 7: the same page rebuilt in React
-- ETA-based matching and an LLM booking agent
+- Day 8: a natural-language booking agent (an LLM that calls this API as a tool)
+- Later: ETA-based matching

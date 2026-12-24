@@ -1,0 +1,43 @@
+.map {
+  height: 100%;
+}
+
+.panel {
+  position: absolute;
+  z-index: 1000;
+  top: 10px;
+  right: 10px;
+  min-width: 220px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.3);
+  font-size: 14px;
+  color: #222;
+}
+
+.panel small {
+  display: block;
+  margin-top: 4px;
+  color: #555;
+}
+
+.nearest {
+  margin: 6px 0 0;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.error {
+  margin-top: 6px;
+  color: #b00020;
+}
+
+.rider-pin {
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  background: #d93025;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}

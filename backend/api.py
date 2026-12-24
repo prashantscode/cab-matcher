@@ -4,6 +4,7 @@ from typing import Annotated, List
 
 import redis
 from fastapi import FastAPI, HTTPException, Path as PathParam, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -16,6 +17,17 @@ app = FastAPI(
     title="cab-matcher",
     version="0.2.0",
     description="Find the nearest drivers to a rider.",
+)
+
+# CORS: which web pages (origins) the browser may let call this API.
+# The React dev server (Vite) runs on port 5173, a different origin from this API on port 8000.
+ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "PUT", "DELETE"],
+    allow_headers=["*"],
 )
 
 DriverId = Annotated[str, PathParam(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
