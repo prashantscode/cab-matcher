@@ -15,6 +15,7 @@ against the brute-force baseline.
 | 5 | `backend/loadtest.py` | Load test: throughput and p50/p95/p99 vs. concurrency, Little's Law check |
 | 6 | `backend/static/index.html`, `backend/simulate.py` | Live Leaflet map with moving simulated drivers and click-to-match |
 | 7 | `frontend/`, CORS in `backend/api.py` | React + Vite + react-leaflet frontend that polls the API; CORS allowlist |
+| 8 | `backend/agent.py`, `places.py`, `agent_cli.py`, `test_agent.py` | Agent loop that turns a sentence into a validated API call (rule-based stand-in model) |
 
 ## Results
 
@@ -88,6 +89,30 @@ CORS: the API allows browser pages from `http://localhost:5173` and
 `http://127.0.0.1:5173` (the Vite dev server) for GET, PUT and DELETE. Edit
 `ALLOWED_ORIGINS` in `backend/api.py` to change it.
 
+## Agent (Day 8)
+
+`backend/agent.py` turns a sentence such as "3 nearest cabs to Vijay Nagar" into a
+call to `GET /nearest` and answers in words. The loop is the one LLM agents use:
+the model decides, our code runs the tool, the result goes back to the model, and
+the model gives the final answer.
+
+The model is a swappable part. Today it is `RuleBasedModel`, a plain-Python
+stand-in that reads place names and counts with regular expressions. It is not
+an LLM and only understands simple requests. A real LLM is planned for Day 9.
+
+Whatever the model produces is treated as untrusted input:
+
+- Tool arguments are validated with Pydantic before the API is called (the agent
+  allows 1 to 10 drivers, stricter than the API's 50).
+- Unknown tool names are refused, and the number of steps is capped.
+- If the API is down or returns an error, the agent says so instead of crashing.
+
+Place coordinates in `places.py` are approximate (a few hundred metres).
+
+```
+python agent_cli.py "3 nearest cabs to Vijay Nagar"
+```
+
 ## Run it
 
 Install dependencies:
@@ -159,10 +184,18 @@ npm run dev
 Open http://localhost:5173 and click the map to place a rider (drag the pin to
 move it). The 3 nearest drivers turn green and are listed in the panel.
 
+Day 8, the agent (needs Redis, the API and some drivers from the simulator):
+
+```
+cd backend
+python agent_cli.py "3 nearest cabs to Vijay Nagar"
+python agent_cli.py "show 50 nearest drivers to Rajwada"
+```
+
 Tests:
 
 ```
-cd backend && python -m pytest -q     # 33 tests
+cd backend && python -m pytest -q     # 52 tests
 cd frontend && npm test               # 4 tests
 ```
 
@@ -196,11 +229,17 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
 - In React, state lives in one parent (`App`) and children display it through
   props. A `useEffect` that starts a polling loop must clean it up, and a
   stable `key` on each marker lets React move dots instead of rebuilding them.
+- An agent is a loop: the model decides, our code runs a tool, the result goes
+  back, repeat. The model's output is untrusted, so arguments are validated
+  before any API call, unknown tools are refused and the loop is capped.
+- Test agents with a fake model: the loop, the validation and the error paths
+  can be tested exactly, without paying for or trusting a real LLM.
 - CORS is enforced by the browser, not the server. A page on one origin can
   only read an API on another if the API names that origin, so the API uses an
   allowlist instead of `*`.
 
 ## Roadmap
 
-- Day 8: a natural-language booking agent (an LLM that calls this API as a tool)
-- Later: ETA-based matching
+- Day 9: replace the stand-in model with a real LLM (same loop, same validation)
+- Later: actually book a driver (assign it so it stops showing as free), then
+  ETA-based matching
