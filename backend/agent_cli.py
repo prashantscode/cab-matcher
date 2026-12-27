@@ -1,6 +1,7 @@
 """Ask the agent a question from the terminal.
 
     python agent_cli.py "3 nearest cabs to Vijay Nagar"          (rule-based stand-in model)
+    python agent_cli.py "book a cab from Vijay Nagar"            (asks you to confirm first)
     python agent_cli.py --llm "3 nearest cabs to Vijay Nagar"    (real Gemini model)
     python agent_cli.py [--llm]                                  (interactive; empty line to quit)
 
@@ -27,8 +28,17 @@ def build_model(use_llm):
     return GeminiModel(key, name)
 
 
+def confirm_booking(tool_name, args):
+    """Ask the person at the keyboard before a real booking is made."""
+    try:
+        answer = input(f"   ? Book the nearest free driver for ({args['lat']}, {args['lon']})? [y/N] ")
+    except EOFError:                      # no keyboard (for example piped input): treat as "no"
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def ask(text, model, client):
-    result = run_agent(text, model, client)
+    result = run_agent(text, model, client, confirm=confirm_booking)
     for line in result.trace:
         print("   .", line)
     print(result.answer)
@@ -54,5 +64,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-    

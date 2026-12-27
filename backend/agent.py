@@ -33,6 +33,11 @@ class NearestArgs(BaseModel):
     k: int = Field(default=3, ge=1, le=MAX_K, description="How many drivers to return")
 
 
+class BookArgs(BaseModel):
+    lat: float = Field(ge=-LAT_LIMIT, le=LAT_LIMIT, description="Rider latitude")
+    lon: float = Field(ge=-180, le=180, description="Rider longitude")
+
+
 class LookupArgs(BaseModel):
     name: str = Field(min_length=1, max_length=100, description="Place name, for example 'Vijay Nagar'")
 
@@ -50,8 +55,18 @@ TOOLS = [
         "description": "Find the k drivers closest to a point. Distances are in km.",
         "parameters": NearestArgs.model_json_schema(),
     },
+    {
+        "name": "book_driver",
+        "description": "Book the nearest free driver for a rider at a point. This is a real action, "
+                       "not a lookup: only call it when the rider clearly asks to book. "
+                       "The rider is asked to confirm before anything is booked.",
+        "parameters": BookArgs.model_json_schema(),
+    },
 ]
-TOOL_ARGS = {"lookup_place": LookupArgs, "find_nearest_drivers": NearestArgs}
+TOOL_ARGS = {"lookup_place": LookupArgs, "find_nearest_drivers": NearestArgs, "book_driver": BookArgs}
+
+# Tools that change something in the world. They only run if a human says yes.
+SIDE_EFFECT_TOOLS = {"book_driver"}
 
 
 @dataclass
@@ -77,6 +92,7 @@ NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
 _NUM = r"(\d+|" + "|".join(NUMBER_WORDS) + r")"
 _COORDS = re.compile(r"(-?\d{1,3}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)")
 _INTENT = re.compile(r"\b(cab|cabs|driver|drivers|car|cars|ride|taxi|nearest|closest|book)\b", re.I)
+_BOOK = re.compile(r"\bbook\b", re.I)
 
 
 def _to_int(word):
@@ -120,12 +136,17 @@ class RuleBasedModel:
         else:
             return Step(text="I can find the nearest drivers to a place, for example: "
                              "'3 nearest cabs to Vijay Nagar'.")
+        if _BOOK.search(text):
+            return Step(tool_name="book_driver", tool_args={"lat": lat, "lon": lon})
         return Step(tool_name="find_nearest_drivers",
                     tool_args={"lat": lat, "lon": lon, "k": _parse_k(text)})
 
     def _after_tool(self, messages, result):
         if "error" in result:
             return Step(text="I could not do that: " + result["error"])
+        if "booking_id" in result:
+            return Step(text=f"Booked driver {result['driver_id']}, {result['distance_km']} km away. "
+                             f"Booking id: {result['booking_id']}.")
         drivers = result["drivers"]
         first = next(m for m in messages if m["role"] == "user")["content"]
         place = find_place(first)
@@ -139,7 +160,7 @@ class RuleBasedModel:
 
 # ---------------------------------------------------------------- running the tool
 
-def _run_tool(name, raw_args, client, result):
+def _run_tool(name, raw_args, client, result, confirm=None):
     """Validate the model's arguments, then run the tool. Never raises."""
     model_cls = TOOL_ARGS.get(name)
     if model_cls is None:
@@ -154,6 +175,22 @@ def _run_tool(name, raw_args, client, result):
         result.trace.append(f"rejected arguments {raw_args}: {problems}")
         hint = f" I can look up 1 to {MAX_K} drivers." if name == "find_nearest_drivers" else ""
         return {"error": f"invalid arguments ({problems}).{hint}"}
+    if name in SIDE_EFFECT_TOOLS:
+        # A real action: nothing happens unless a human says yes to these exact, validated values.
+        if confirm is None or not confirm(name, args.model_dump()):
+            result.trace.append("booking not confirmed by the rider")
+            return {"error": "the rider did not confirm the booking, so nothing was booked"}
+        result.trace.append("booking confirmed by the rider")
+        try:
+            result.api_calls += 1
+            res = client.post("/bookings", json=args.model_dump())
+        except httpx.HTTPError as e:
+            return {"error": f"the dispatch service could not be reached ({type(e).__name__})"}
+        if res.status_code == 404:
+            return {"error": "no drivers are available right now"}
+        if res.status_code != 201:
+            return {"error": f"the dispatch service returned status {res.status_code}"}
+        return res.json()
     if name == "lookup_place":
         place = find_place(args.name)
         if place is None:
@@ -175,11 +212,17 @@ def _summary(tool_result):
         return "error: " + tool_result["error"]
     if "found" in tool_result:
         return f"{tool_result['found']} drivers"
+    if "booking_id" in tool_result:
+        return f"booked {tool_result['driver_id']} (booking {tool_result['booking_id']})"
     return f"{tool_result['name']} at ({tool_result['lat']}, {tool_result['lon']})"
 
 
-def run_agent(user_text, model, client, max_steps=4):
-    """Run the loop. client is an httpx-style client already pointed at the API."""
+def run_agent(user_text, model, client, max_steps=5, confirm=None):
+    """Run the loop. client is an httpx-style client already pointed at the API.
+
+    confirm(tool_name, args) -> bool is asked before any side-effect tool (booking) runs.
+    With no confirm function, such tools are refused.
+    """
     result = AgentResult(answer="")
     messages = [{"role": "user", "content": user_text}]
     for _ in range(max_steps):
@@ -199,7 +242,7 @@ def run_agent(user_text, model, client, max_steps=4):
         if step.raw:
             call_msg["raw"] = step.raw
         messages.append(call_msg)
-        tool_result = _run_tool(step.tool_name, step.tool_args, client, result)
+        tool_result = _run_tool(step.tool_name, step.tool_args, client, result, confirm)
         result.trace.append("tool result: " + _summary(tool_result))
         messages.append({"role": "tool", "name": step.tool_name, "content": tool_result})
     result.answer = "I could not finish that request. Please try rephrasing it."

@@ -26,7 +26,7 @@ ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "PUT", "DELETE"],
+    allow_methods=["GET", "PUT", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -59,11 +59,25 @@ class MapDriver(BaseModel):
     driver_id: str
     lat: float
     lon: float
+    busy: bool = False
 
 
 class DriversResponse(BaseModel):
     count: int
     drivers: List[MapDriver]
+
+
+class Booking(BaseModel):
+    booking_id: str
+    driver_id: str
+    status: str
+    rider_lat: float
+    rider_lon: float
+    distance_km: float
+    created_at: float
+
+
+BookingId = Annotated[str, PathParam(pattern=r"^[a-f0-9]{12}$")]
 
 
 @app.middleware("http")
@@ -100,7 +114,8 @@ def drivers_in_circle(
     limit: Annotated[int, Query(ge=1, le=1000)] = 300,
 ):
     rows = store.within_radius(lat, lon, radius_km, limit)
-    drivers = [MapDriver(driver_id=m, lat=la, lon=lo) for m, la, lo in rows]
+    busy = store.busy_among(m for m, _, _ in rows)
+    drivers = [MapDriver(driver_id=m, lat=la, lon=lo, busy=m in busy) for m, la, lo in rows]
     return DriversResponse(count=len(drivers), drivers=drivers)
 
 
@@ -124,10 +139,46 @@ def nearest(
     lat: Annotated[float, Query(ge=-LAT_LIMIT, le=LAT_LIMIT)],
     lon: Annotated[float, Query(ge=-180, le=180)],
     k: Annotated[int, Query(ge=1, le=50)] = 5,
+    available_only: bool = True,
 ):
-    results = store.nearest(lat, lon, k)
+    results = store.nearest_available(lat, lon, k) if available_only else store.nearest(lat, lon, k)
     drivers = [NearbyDriver(driver_id=m, distance_km=round(d, 3)) for m, d in results]
     return NearestResponse(lat=lat, lon=lon, k=k, found=len(drivers), drivers=drivers)
+
+
+@app.post("/bookings", response_model=Booking, status_code=201)
+def create_booking(rider: Location):
+    booking = store.book(rider.lat, rider.lon)
+    if booking is None:
+        raise HTTPException(status_code=404, detail="No drivers available")
+    return Booking(**store.get_booking(booking["booking_id"]))
+
+
+@app.get("/bookings/{booking_id}", response_model=Booking)
+def read_booking(booking_id: BookingId):
+    booking = store.get_booking(booking_id)
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    return Booking(**booking)
+
+
+def _finish(booking_id, new_status):
+    booking, changed = store.finish_booking(booking_id, new_status)
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if not changed:
+        raise HTTPException(status_code=409, detail=f"Booking is already {booking['status']}")
+    return Booking(**booking)
+
+
+@app.post("/bookings/{booking_id}/complete", response_model=Booking)
+def complete_booking(booking_id: BookingId):
+    return _finish(booking_id, "completed")
+
+
+@app.post("/bookings/{booking_id}/cancel", response_model=Booking)
+def cancel_booking(booking_id: BookingId):
+    return _finish(booking_id, "cancelled")
 
 
 # The map page lives in backend/static/ and is served by this same server at /map/.

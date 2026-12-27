@@ -1,4 +1,6 @@
 import os
+import time
+import uuid
 
 import redis
 
@@ -6,6 +8,8 @@ REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 KEY = os.environ.get("DRIVERS_KEY", "drivers")
 MAX_RADIUS_KM = 100.0
+BUSY_TTL_SECONDS = int(os.environ.get("BUSY_TTL_SECONDS", "600"))   # a booked driver frees itself after this
+BOOKING_TTL_SECONDS = 24 * 3600                                    # booking records are kept one day
 
 # One client = one connection pool, safe to share across threads.
 r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
@@ -47,7 +51,8 @@ def nearest(lat, lon, k, start_radius_km=1.0, max_radius_km=MAX_RADIUS_KM):
         if len(res) == k or radius >= max_radius_km:
             return [(member, float(dist)) for member, dist in res]
         radius *= 2
-        
+
+
 def within_radius(lat, lon, radius_km, limit):
     """Drivers inside a circle, nearest first, as (driver_id, lat, lon). Used by the map."""
     res = r.geosearch(
@@ -56,4 +61,99 @@ def within_radius(lat, lon, radius_km, limit):
         sort="ASC", count=limit, withcoord=True,
     )
     # With WITHCOORD, redis-py gives [member, (lon, lat)] for each driver.
-    return [(member, coord[1], coord[0]) for member, coord in res]        
+    return [(member, coord[1], coord[0]) for member, coord in res]
+
+
+# ---------------------------------------------------------------- bookings (Day 10)
+#
+# Redis keys (all start with KEY so tests using a separate key never touch real data):
+#   <KEY>:busy:<driver_id>   = booking_id   (expires by itself; its existence means "busy")
+#   <KEY>:booking:<id>       = hash with the booking's details
+
+# Delete the busy key only if it still holds OUR booking id (compare-and-delete, atomic in Redis).
+_RELEASE = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+
+def _busy_key(driver_id):
+    return f"{KEY}:busy:{driver_id}"
+
+
+def _booking_key(booking_id):
+    return f"{KEY}:booking:{booking_id}"
+
+
+def busy_among(driver_ids):
+    """The subset of driver_ids that currently have a booking."""
+    ids = list(driver_ids)
+    if not ids:
+        return set()
+    pipe = r.pipeline(transaction=False)
+    for d in ids:
+        pipe.exists(_busy_key(d))
+    return {d for d, flag in zip(ids, pipe.execute()) if flag}
+
+
+def nearest_available(lat, lon, k, max_fetch=2000):
+    """Like nearest(), but skips drivers who are busy. Fetches extra candidates, then filters."""
+    fetch = k * 3 + 10
+    while True:
+        candidates = nearest(lat, lon, fetch)
+        busy = busy_among(m for m, _ in candidates)
+        free = [(m, d) for m, d in candidates if m not in busy]
+        if len(free) >= k or len(candidates) < fetch or fetch >= max_fetch:
+            return free[:k]
+        fetch = min(fetch * 2, max_fetch)
+
+
+def book(lat, lon, candidates=20):
+    """Give the rider the nearest free driver, or return None if nobody is free.
+
+    The claim is SET ... NX: Redis lets exactly one caller create the busy key, so two riders
+    can never get the same driver, even if they ask at the same instant.
+    """
+    for driver_id, dist in nearest_available(lat, lon, candidates):
+        booking_id = uuid.uuid4().hex[:12]
+        if r.set(_busy_key(driver_id), booking_id, nx=True, ex=BUSY_TTL_SECONDS):
+            booking = {
+                "booking_id": booking_id, "driver_id": driver_id, "status": "assigned",
+                "rider_lat": lat, "rider_lon": lon,
+                "distance_km": round(dist, 3), "created_at": time.time(),
+            }
+            r.hset(_booking_key(booking_id), mapping=booking)
+            r.expire(_booking_key(booking_id), BOOKING_TTL_SECONDS)
+            return booking
+        # Somebody else claimed this driver a moment ago: try the next one.
+    return None
+
+
+def get_booking(booking_id):
+    data = r.hgetall(_booking_key(booking_id))
+    if not data:
+        return None
+    return {
+        "booking_id": data["booking_id"], "driver_id": data["driver_id"], "status": data["status"],
+        "rider_lat": float(data["rider_lat"]), "rider_lon": float(data["rider_lon"]),
+        "distance_km": float(data["distance_km"]), "created_at": float(data["created_at"]),
+    }
+
+
+def finish_booking(booking_id, new_status):
+    """Mark a booking completed or cancelled and free its driver.
+
+    Returns (booking, changed). changed is False if the booking was already finished.
+    Returns (None, False) if the booking does not exist.
+    """
+    booking = get_booking(booking_id)
+    if booking is None:
+        return None, False
+    if booking["status"] != "assigned":
+        return booking, False
+    r.eval(_RELEASE, 1, _busy_key(booking["driver_id"]), booking_id)
+    r.hset(_booking_key(booking_id), "status", new_status)
+    booking["status"] = new_status
+    return booking, True

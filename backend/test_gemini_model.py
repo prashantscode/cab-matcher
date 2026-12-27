@@ -63,7 +63,7 @@ def test_request_shape_and_key_in_header_not_url():
     assert body["contents"] == [{"role": "user", "parts": [{"text": "3 nearest cabs to Vijay Nagar"}]}]
     assert "lookup_place" in body["systemInstruction"]["parts"][0]["text"]
     names = [d["name"] for d in body["tools"][0]["functionDeclarations"]]
-    assert names == ["lookup_place", "find_nearest_drivers"]
+    assert names == ["lookup_place", "find_nearest_drivers", "book_driver"]
 
 
 def test_schema_is_cleaned_to_what_gemini_accepts():

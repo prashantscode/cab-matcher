@@ -17,6 +17,7 @@ against the brute-force baseline.
 | 7 | `frontend/`, CORS in `backend/api.py` | React + Vite + react-leaflet frontend that polls the API; CORS allowlist |
 | 8 | `backend/agent.py`, `places.py`, `agent_cli.py`, `test_agent.py` | Agent loop that turns a sentence into a validated API call (rule-based stand-in model) |
 | 9 | `backend/gemini_model.py`, `list_models.py`, `test_gemini_model.py` | A real LLM (Google Gemini) behind the same loop, with two tools and retries |
+| 10 | `backend/store.py`, `api.py`, `test_booking.py`, `test_agent_booking.py` | Bookings: atomic driver claim, busy drivers, agent booking with human confirmation |
 
 ## Results
 
@@ -80,15 +81,39 @@ benchmarks, and the two are not a fair comparison.
 | PUT | `/drivers/{driver_id}/location` | Create or move a driver |
 | GET | `/drivers/{driver_id}` | Where is this driver? |
 | DELETE | `/drivers/{driver_id}` | Driver goes offline |
-| GET | `/drivers?lat=..&lon=..&radius_km=..&limit=..` | Drivers inside a circle, nearest first (used by the map) |
-| GET | `/nearest?lat=..&lon=..&k=5` | The k nearest drivers to a rider |
+| GET | `/drivers?lat=..&lon=..&radius_km=..&limit=..` | Drivers inside a circle, nearest first, each with a `busy` flag (used by the map) |
+| GET | `/nearest?lat=..&lon=..&k=5` | The k nearest free drivers (add `&available_only=false` to include busy ones) |
+| POST | `/bookings` | Book the nearest free driver for a rider (`{"lat":..,"lon":..}`), 404 if nobody is free |
+| GET | `/bookings/{booking_id}` | Look up a booking |
+| POST | `/bookings/{booking_id}/complete` | Finish the trip and free the driver (409 if already finished) |
+| POST | `/bookings/{booking_id}/cancel` | Cancel and free the driver (409 if already finished) |
 | GET | `/map/` | The Day 6 plain-HTML live map |
 
 Interactive docs are served at `/docs` when the server is running.
 
 CORS: the API allows browser pages from `http://localhost:5173` and
-`http://127.0.0.1:5173` (the Vite dev server) for GET, PUT and DELETE. Edit
+`http://127.0.0.1:5173` (the Vite dev server) for GET, POST, PUT and DELETE. Edit
 `ALLOWED_ORIGINS` in `backend/api.py` to change it.
+
+## Bookings (Day 10)
+
+A booking gives a rider the nearest free driver and marks that driver busy.
+
+- **No double booking.** The claim is a Redis `SET ... NX`: only one caller can
+  create a driver's busy key, so two riders asking at the same instant never get
+  the same driver. A test fires 40 simultaneous bookings at 5 drivers and checks
+  that exactly 5 succeed with 5 different drivers.
+- **Busy drivers are skipped.** `/nearest` fetches extra candidates and filters
+  out busy ones (widening the fetch if the closest ones are all busy).
+- **No stuck drivers.** The busy key expires by itself after 10 minutes
+  (`BUSY_TTL_SECONDS`), so a crash never locks a driver forever.
+- **Safe release.** Completing or cancelling frees the driver only if the busy
+  key still holds that booking's id (a small Lua compare-and-delete), so an old
+  booking can never free a driver that now belongs to a newer one.
+
+Known limits: the simulated drivers keep moving after a booking (there is no
+pickup logic), and repeating `POST /bookings` books again (a real service would
+use an idempotency key).
 
 ## Agent (Days 8 and 9)
 
@@ -105,11 +130,19 @@ The model is a swappable part (anything with a `next_step(messages)` method):
 - `GeminiModel` (Day 9, `gemini_model.py`): Google Gemini over its REST API with
   `httpx`. Start the CLI with `--llm` to use it.
 
-Two tools are available to the model:
+Three tools are available to the model:
 
 - `lookup_place(name)`: place name to coordinates, from a small list in
   `places.py` (approximate, a few hundred metres).
 - `find_nearest_drivers(lat, lon, k)`: calls `GET /nearest`.
+- `book_driver(lat, lon)` (Day 10): calls `POST /bookings`. This one changes
+  something in the world, so it only runs after a human confirms: the CLI asks
+  `[y/N]` and shows the validated coordinates. With no confirmation function, or
+  a "no", nothing is booked and the model is told so. The Gemini side of
+  booking is covered by tests with a scripted fake Gemini, and was checked by
+  hand once against the real model (`gemini-3.5-flash-lite`): "book me a cab at
+  Palasia" asked for confirmation before booking, and "what cabs are near
+  Palasia?" only searched. That is one run each, not a guarantee.
 
 With Gemini the model chains them itself: look up the place, then search near
 those coordinates, so coordinates come from a tool and not from the model's memory.
@@ -215,6 +248,16 @@ python agent_cli.py "3 nearest cabs to Vijay Nagar"
 python agent_cli.py "show 50 nearest drivers to Rajwada"
 ```
 
+Day 10, booking (needs Redis, the API and some drivers from the simulator):
+
+```
+cd backend
+python agent_cli.py "book a cab from Vijay Nagar"     # asks [y/N] first
+```
+
+Free the driver afterwards at http://127.0.0.1:8000/docs with
+`POST /bookings/{booking_id}/complete`, or it frees itself after 10 minutes.
+
 Day 9, a real LLM. Get a free key from Google AI Studio. In the terminal that
 will run the agent, type it without echo and without saving it to a file:
 
@@ -230,7 +273,7 @@ python agent_cli.py --llm "3 nearest cabs to Vijay Nagar"
 Tests (none of them need a key; Gemini is replaced by a fake server):
 
 ```
-cd backend && python -m pytest -q     # 81 tests
+cd backend && python -m pytest -q     # 107 tests
 cd frontend && npm test               # 4 tests
 ```
 
@@ -276,6 +319,11 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
 - External APIs fail temporarily. I hit a 503 "high demand" error on one model
   on day one of using Gemini, so errors like it are retried with a pause and a
   cap, while errors caused by my own request are not.
+- Two riders must never get one driver. Let the database arbitrate with an
+  atomic claim (`SET NX`), not a read followed by a write, and test it with
+  real concurrency. Release a claim only if it is still yours (compare-and-delete).
+- An agent that can only look things up is low risk; one that can act is not.
+  Actions need a human confirmation, and the checks run on validated arguments.
 - A key belongs in an environment variable. It stays out of the code, the URL,
   the logs and git.
 - Fake the LLM in tests so every path (blocked, empty, rate-limited, invalid
@@ -286,5 +334,7 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
 
 ## Roadmap
 
-- Day 10: actually book a driver (assign it so it stops showing as free)
+- Day 11: upgrade the React frontend: book from the map, busy drivers in grey,
+  a chat box that talks to the agent
+- Day 12: polish for the portfolio (layout, screenshots, short demo)
 - Later: ETA-based matching
