@@ -16,6 +16,7 @@ against the brute-force baseline.
 | 6 | `backend/static/index.html`, `backend/simulate.py` | Live Leaflet map with moving simulated drivers and click-to-match |
 | 7 | `frontend/`, CORS in `backend/api.py` | React + Vite + react-leaflet frontend that polls the API; CORS allowlist |
 | 8 | `backend/agent.py`, `places.py`, `agent_cli.py`, `test_agent.py` | Agent loop that turns a sentence into a validated API call (rule-based stand-in model) |
+| 9 | `backend/gemini_model.py`, `list_models.py`, `test_gemini_model.py` | A real LLM (Google Gemini) behind the same loop, with two tools and retries |
 
 ## Results
 
@@ -89,29 +90,51 @@ CORS: the API allows browser pages from `http://localhost:5173` and
 `http://127.0.0.1:5173` (the Vite dev server) for GET, PUT and DELETE. Edit
 `ALLOWED_ORIGINS` in `backend/api.py` to change it.
 
-## Agent (Day 8)
+## Agent (Days 8 and 9)
 
-`backend/agent.py` turns a sentence such as "3 nearest cabs to Vijay Nagar" into a
-call to `GET /nearest` and answers in words. The loop is the one LLM agents use:
-the model decides, our code runs the tool, the result goes back to the model, and
-the model gives the final answer.
+`backend/agent.py` turns a sentence such as "3 nearest cabs to Vijay Nagar" into
+calls to the API and answers in words. The loop is the one LLM agents use: the
+model decides, our code runs a tool, the result goes back to the model, and the
+model gives the final answer.
 
-The model is a swappable part. Today it is `RuleBasedModel`, a plain-Python
-stand-in that reads place names and counts with regular expressions. It is not
-an LLM and only understands simple requests. A real LLM is planned for Day 9.
+The model is a swappable part (anything with a `next_step(messages)` method):
+
+- `RuleBasedModel` (Day 8): a plain-Python stand-in that reads place names and
+  counts with regular expressions. It is not an LLM and only understands simple
+  requests. It is used in most of the tests.
+- `GeminiModel` (Day 9, `gemini_model.py`): Google Gemini over its REST API with
+  `httpx`. Start the CLI with `--llm` to use it.
+
+Two tools are available to the model:
+
+- `lookup_place(name)`: place name to coordinates, from a small list in
+  `places.py` (approximate, a few hundred metres).
+- `find_nearest_drivers(lat, lon, k)`: calls `GET /nearest`.
+
+With Gemini the model chains them itself: look up the place, then search near
+those coordinates, so coordinates come from a tool and not from the model's memory.
 
 Whatever the model produces is treated as untrusted input:
 
-- Tool arguments are validated with Pydantic before the API is called (the agent
+- Tool arguments are validated with Pydantic before anything runs (the agent
   allows 1 to 10 drivers, stricter than the API's 50).
 - Unknown tool names are refused, and the number of steps is capped.
-- If the API is down or returns an error, the agent says so instead of crashing.
+- If the API is down or the model fails, the agent says so instead of crashing.
 
-Place coordinates in `places.py` are approximate (a few hundred metres).
+Gemini details:
 
-```
-python agent_cli.py "3 nearest cabs to Vijay Nagar"
-```
+- Gemini 3 and newer models require the "thought signature" from each function
+  call to be sent back with the next request, so the raw model part is stored
+  and echoed unchanged. A test fails if this is broken.
+- Temporary errors (429, 500, 502, 503, 504, network errors) are retried twice
+  with a 1 s and 3 s pause, and a server "retry-after" hint is respected up to
+  10 s. Errors on our side (400, 401, 403, 404) are not retried.
+- The API key is read from the `GEMINI_API_KEY` environment variable and sent in
+  a request header. It is never in the code, the URL or an error message.
+- Model names change often, so the model is the `GEMINI_MODEL` setting and
+  `python list_models.py` shows which names your key can use.
+- On the free tier Google may use prompts to improve its products, so send
+  nothing private.
 
 ## Run it
 
@@ -192,10 +215,22 @@ python agent_cli.py "3 nearest cabs to Vijay Nagar"
 python agent_cli.py "show 50 nearest drivers to Rajwada"
 ```
 
-Tests:
+Day 9, a real LLM. Get a free key from Google AI Studio. In the terminal that
+will run the agent, type it without echo and without saving it to a file:
 
 ```
-cd backend && python -m pytest -q     # 52 tests
+read -s GEMINI_API_KEY
+export GEMINI_API_KEY
+cd backend
+python list_models.py                       # model names your key can use
+export GEMINI_MODEL=gemini-3.5-flash-lite   # optional; pick any name from the list
+python agent_cli.py --llm "3 nearest cabs to Vijay Nagar"
+```
+
+Tests (none of them need a key; Gemini is replaced by a fake server):
+
+```
+cd backend && python -m pytest -q     # 81 tests
 cd frontend && npm test               # 4 tests
 ```
 
@@ -234,12 +269,22 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
   before any API call, unknown tools are refused and the loop is capped.
 - Test agents with a fake model: the loop, the validation and the error paths
   can be tested exactly, without paying for or trusting a real LLM.
+- Treat an LLM like any other untrusted client. Its tool arguments are
+  validated, its tool names checked and its steps capped, however good the model is.
+- Give the model tools instead of trusting its memory: it looks up coordinates
+  and does not invent them.
+- External APIs fail temporarily. I hit a 503 "high demand" error on one model
+  on day one of using Gemini, so errors like it are retried with a pause and a
+  cap, while errors caused by my own request are not.
+- A key belongs in an environment variable. It stays out of the code, the URL,
+  the logs and git.
+- Fake the LLM in tests so every path (blocked, empty, rate-limited, invalid
+  arguments) is covered exactly. The real model is checked by hand.
 - CORS is enforced by the browser, not the server. A page on one origin can
   only read an API on another if the API names that origin, so the API uses an
   allowlist instead of `*`.
 
 ## Roadmap
 
-- Day 9: replace the stand-in model with a real LLM (same loop, same validation)
-- Later: actually book a driver (assign it so it stops showing as free), then
-  ETA-based matching
+- Day 10: actually book a driver (assign it so it stops showing as free)
+- Later: ETA-based matching

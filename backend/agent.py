@@ -5,8 +5,8 @@ The loop is the same one real LLM agents use:
     user text -> model decides -> (tool call -> we run it -> result back to model)* -> final answer
 
 The model is a swappable part: anything with a next_step(messages) method.
-Today that is RuleBasedModel, a plain-Python stand-in (NOT an LLM). Day 9 swaps in a
-real one. The important rule is already here: whatever the model produces is
+RuleBasedModel is a plain-Python stand-in (NOT an LLM); gemini_model.GeminiModel is a
+real one. The important rule is the same for both: whatever the model produces is
 untrusted input, so we validate it before it touches the API.
 """
 import re
@@ -22,6 +22,10 @@ LAT_LIMIT = 85.05112878   # same limit as the API
 MAX_K = 10                # the agent is stricter than the API (which allows 50)
 
 
+class ModelError(Exception):
+    """The model could not give an answer (network, quota, blocked...). Safe to show to the user."""
+
+
 class NearestArgs(BaseModel):
     """The arguments the model is allowed to pass to the tool."""
     lat: float = Field(ge=-LAT_LIMIT, le=LAT_LIMIT, description="Rider latitude")
@@ -29,12 +33,25 @@ class NearestArgs(BaseModel):
     k: int = Field(default=3, ge=1, le=MAX_K, description="How many drivers to return")
 
 
-# What a real LLM would be shown: the tool's name, purpose and argument schema.
-TOOLS = [{
-    "name": "find_nearest_drivers",
-    "description": "Find the k drivers closest to a point. Distances are in km.",
-    "parameters": NearestArgs.model_json_schema(),
-}]
+class LookupArgs(BaseModel):
+    name: str = Field(min_length=1, max_length=100, description="Place name, for example 'Vijay Nagar'")
+
+
+# What a real LLM is shown: each tool's name, purpose and argument schema.
+TOOLS = [
+    {
+        "name": "lookup_place",
+        "description": "Turn a place name in Indore into latitude and longitude. "
+                       "Returns an error listing the known places if the name is not known.",
+        "parameters": LookupArgs.model_json_schema(),
+    },
+    {
+        "name": "find_nearest_drivers",
+        "description": "Find the k drivers closest to a point. Distances are in km.",
+        "parameters": NearestArgs.model_json_schema(),
+    },
+]
+TOOL_ARGS = {"lookup_place": LookupArgs, "find_nearest_drivers": NearestArgs}
 
 
 @dataclass
@@ -43,6 +60,7 @@ class Step:
     tool_name: Optional[str] = None
     tool_args: Optional[dict] = None
     text: Optional[str] = None
+    raw: Optional[dict] = None   # provider-specific data to send back unchanged (e.g. Gemini's thought signature)
 
 
 @dataclass
@@ -122,15 +140,26 @@ class RuleBasedModel:
 # ---------------------------------------------------------------- running the tool
 
 def _run_tool(name, raw_args, client, result):
-    """Validate the model's arguments, then call the API. Never raises."""
-    if name != "find_nearest_drivers":
+    """Validate the model's arguments, then run the tool. Never raises."""
+    model_cls = TOOL_ARGS.get(name)
+    if model_cls is None:
         return {"error": f"unknown tool '{name}'"}
     try:
-        args = NearestArgs(**(raw_args or {}))
-    except ValidationError as e:
-        problems = "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors())
+        args = model_cls(**(raw_args or {}))
+    except (ValidationError, TypeError) as e:
+        if isinstance(e, ValidationError):
+            problems = "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors())
+        else:
+            problems = "arguments must be an object"
         result.trace.append(f"rejected arguments {raw_args}: {problems}")
-        return {"error": f"invalid arguments ({problems}). I can look up 1 to {MAX_K} drivers."}
+        hint = f" I can look up 1 to {MAX_K} drivers." if name == "find_nearest_drivers" else ""
+        return {"error": f"invalid arguments ({problems}).{hint}"}
+    if name == "lookup_place":
+        place = find_place(args.name)
+        if place is None:
+            return {"error": f"unknown place '{args.name}'. Known places: " + ", ".join(known_places())}
+        pname, lat, lon = place
+        return {"name": pname.title(), "lat": lat, "lon": lon}
     try:
         result.api_calls += 1
         res = client.get("/nearest", params=args.model_dump())
@@ -141,22 +170,37 @@ def _run_tool(name, raw_args, client, result):
     return res.json()
 
 
+def _summary(tool_result):
+    if "error" in tool_result:
+        return "error: " + tool_result["error"]
+    if "found" in tool_result:
+        return f"{tool_result['found']} drivers"
+    return f"{tool_result['name']} at ({tool_result['lat']}, {tool_result['lon']})"
+
+
 def run_agent(user_text, model, client, max_steps=4):
     """Run the loop. client is an httpx-style client already pointed at the API."""
     result = AgentResult(answer="")
     messages = [{"role": "user", "content": user_text}]
     for _ in range(max_steps):
-        step = model.next_step(messages)
+        try:
+            step = model.next_step(messages)
+        except ModelError as e:
+            result.trace.append(f"model error: {e}")
+            result.answer = f"The language model could not answer right now: {e}"
+            return result
         if step.tool_name is None:
             result.answer = step.text or ""
             result.trace.append("final answer")
             return result
         result.trace.append(f"tool call: {step.tool_name}({step.tool_args})")
-        messages.append({"role": "assistant", "tool_call": {"name": step.tool_name,
-                                                              "arguments": step.tool_args}})
+        call_msg = {"role": "assistant", "tool_call": {"name": step.tool_name,
+                                                        "arguments": step.tool_args}}
+        if step.raw:
+            call_msg["raw"] = step.raw
+        messages.append(call_msg)
         tool_result = _run_tool(step.tool_name, step.tool_args, client, result)
-        result.trace.append("tool result: " + (f"error: {tool_result['error']}" if "error" in tool_result
-                                              else f"{tool_result['found']} drivers"))
+        result.trace.append("tool result: " + _summary(tool_result))
         messages.append({"role": "tool", "name": step.tool_name, "content": tool_result})
     result.answer = "I could not finish that request. Please try rephrasing it."
     result.trace.append(f"stopped after {max_steps} steps")
