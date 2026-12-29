@@ -33,3 +33,18 @@ def test_preflight_for_a_put_is_answered():
     assert res.status_code == 200
     assert res.headers["access-control-allow-origin"] == REACT_DEV_SERVER
     assert "PUT" in res.headers["access-control-allow-methods"]
+
+
+def test_preflight_for_the_browser_post_calls_is_answered():
+    for path in ("/bookings", "/agent/chat"):
+        res = client.options(
+            path,
+            headers={
+                "Origin": REACT_DEV_SERVER,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert res.status_code == 200, path
+        assert res.headers["access-control-allow-origin"] == REACT_DEV_SERVER
+        assert "POST" in res.headers["access-control-allow-methods"]

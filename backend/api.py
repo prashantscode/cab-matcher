@@ -1,15 +1,20 @@
+import os
 import time
+from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, List
+from typing import Annotated, List, Optional
 
+import httpx
 import redis
-from fastapi import FastAPI, HTTPException, Path as PathParam, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import store
+from agent import RuleBasedModel, run_agent
+from gemini_model import DEFAULT_MODEL, GeminiModel
 
 LAT_LIMIT = 85.05112878   # Redis geo can't store latitudes beyond this
 
@@ -179,6 +184,59 @@ def complete_booking(booking_id: BookingId):
 @app.post("/bookings/{booking_id}/cancel", response_model=Booking)
 def cancel_booking(booking_id: BookingId):
     return _finish(booking_id, "cancelled")
+
+
+# ---------------------------------------------------------------- chat with the agent (Day 11)
+
+@lru_cache(maxsize=1)
+def get_agent_model():
+    """Gemini if GEMINI_API_KEY was set when the server started, otherwise the rule-based stand-in."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if key:
+        return GeminiModel(key, os.environ.get("GEMINI_MODEL", DEFAULT_MODEL))
+    return RuleBasedModel()
+
+
+def get_tool_client():
+    """The agent calls this same API over HTTP, like any other client. Set CAB_API_URL if the port differs."""
+    with httpx.Client(base_url=os.environ.get("CAB_API_URL", "http://127.0.0.1:8000"), timeout=5.0) as client:
+        yield client
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=500)
+
+
+class PendingBooking(BaseModel):
+    lat: float
+    lon: float
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    model: str                                   # which model answered, shown in the page
+    trace: List[str]                             # what the agent did, step by step
+    pending_booking: Optional[PendingBooking] = None
+
+
+@app.post("/agent/chat", response_model=ChatResponse)
+def agent_chat(req: ChatRequest, model=Depends(get_agent_model), tool_client=Depends(get_tool_client)):
+    proposals = []
+
+    def propose(tool_name, args):
+        # The agent may only PROPOSE a booking. We never book here: the person has to click
+        # Confirm in the page, which then calls POST /bookings itself.
+        proposals.append(args)
+        return False
+
+    result = run_agent(req.message, model, tool_client, confirm=propose)
+    label = getattr(model, "model", "rule-based")
+    if proposals:
+        return ChatResponse(
+            answer="I can book the nearest free driver for that spot. Please confirm below.",
+            model=label, trace=result.trace, pending_booking=PendingBooking(**proposals[0]),
+        )
+    return ChatResponse(answer=result.answer, model=label, trace=result.trace)
 
 
 # The map page lives in backend/static/ and is served by this same server at /map/.

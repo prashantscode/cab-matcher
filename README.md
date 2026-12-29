@@ -18,6 +18,7 @@ against the brute-force baseline.
 | 8 | `backend/agent.py`, `places.py`, `agent_cli.py`, `test_agent.py` | Agent loop that turns a sentence into a validated API call (rule-based stand-in model) |
 | 9 | `backend/gemini_model.py`, `list_models.py`, `test_gemini_model.py` | A real LLM (Google Gemini) behind the same loop, with two tools and retries |
 | 10 | `backend/store.py`, `api.py`, `test_booking.py`, `test_agent_booking.py` | Bookings: atomic driver claim, busy drivers, agent booking with human confirmation |
+| 11 | `frontend/src/` (`ChatBox.jsx`, `Panel.jsx`, `MapView.jsx`, `App.jsx`), `POST /agent/chat` | React UI: book from the map, busy drivers in grey, a chat box where the agent can only propose a booking |
 
 ## Results
 
@@ -87,6 +88,7 @@ benchmarks, and the two are not a fair comparison.
 | GET | `/bookings/{booking_id}` | Look up a booking |
 | POST | `/bookings/{booking_id}/complete` | Finish the trip and free the driver (409 if already finished) |
 | POST | `/bookings/{booking_id}/cancel` | Cancel and free the driver (409 if already finished) |
+| POST | `/agent/chat` | Send a sentence (`{"message":".."}`) to the agent. Returns the answer, the model used and a trace. A booking request comes back as `pending_booking` and is never booked here |
 | GET | `/map/` | The Day 6 plain-HTML live map |
 
 Interactive docs are served at `/docs` when the server is running.
@@ -240,6 +242,24 @@ npm run dev
 Open http://localhost:5173 and click the map to place a rider (drag the pin to
 move it). The 3 nearest drivers turn green and are listed in the panel.
 
+Day 11, booking and chat in the page. Same four terminals. To make the chat use
+Gemini, set the key in the terminal that starts the API (the model is chosen
+when the server starts); without a key the chat uses the rule-based model:
+
+```
+read -s GEMINI_API_KEY
+export GEMINI_API_KEY
+export GEMINI_MODEL=gemini-3.5-flash-lite
+uvicorn api:app --reload --port 8000
+```
+
+In the page: click the map, press "Book nearest driver" (your driver turns
+amber), then "Complete trip". In the chat try `book a cab from Palasia`: it
+shows Confirm and No thanks, and only Confirm books. The chat title shows which
+model answered. The agent calls the API on `127.0.0.1:8000`; set `CAB_API_URL`
+if you run it on another port. `/agent/chat` has no login or rate limit, so it
+is for local use only.
+
 Day 8, the agent (needs Redis, the API and some drivers from the simulator):
 
 ```
@@ -273,8 +293,8 @@ python agent_cli.py --llm "3 nearest cabs to Vijay Nagar"
 Tests (none of them need a key; Gemini is replaced by a fake server):
 
 ```
-cd backend && python -m pytest -q     # 107 tests
-cd frontend && npm test               # 4 tests
+cd backend && python -m pytest -q     # 115 tests
+cd frontend && npm test               # 9 tests
 ```
 
 Windows note: if `npm run dev` fails with an "Application Control policy has
@@ -328,13 +348,19 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
   the logs and git.
 - Fake the LLM in tests so every path (blocked, empty, rate-limited, invalid
   arguments) is covered exactly. The real model is checked by hand.
+- The agent may propose, only a person may act. The chat endpoint never books:
+  it returns a `pending_booking`, and the page's Confirm button makes the real
+  `POST /bookings`. A model can be wrong or manipulated, so the click is the gate.
+- When the UI refreshes every second, errors from user actions need their own
+  state. A shared error message was wiped by the next refresh.
+- A CSS class name is global: my legend dot and the driver list both used
+  `nearest`, so the list's margins pushed the dot out of line. Scope styles
+  (`pre.nearest`) or use distinct names.
 - CORS is enforced by the browser, not the server. A page on one origin can
   only read an API on another if the API names that origin, so the API uses an
   allowlist instead of `*`.
 
 ## Roadmap
 
-- Day 11: upgrade the React frontend: book from the map, busy drivers in grey,
-  a chat box that talks to the agent
 - Day 12: polish for the portfolio (layout, screenshots, short demo)
 - Later: ETA-based matching

@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import {
@@ -7,13 +8,16 @@ import {
   Polyline,
   TileLayer,
   Tooltip,
+  useMap,
   useMapEvents,
 } from "react-leaflet";
 import LiveData from "./LiveData";
 
 const CENTER = [22.7196, 75.8577];
-const BLUE = "#1f6feb";
-const GREEN = "#1a7f37";
+const BLUE = "#1f6feb"; // free driver
+const GREEN = "#1a7f37"; // one of the 3 nearest
+const GREY = "#8b949e"; // busy (has a booking)
+const AMBER = "#d29922"; // the driver you booked
 
 // A plain red dot made with CSS (see .rider-pin in App.css), so we need no image files.
 const riderIcon = L.divIcon({ className: "rider-pin", iconSize: [22, 22] });
@@ -26,10 +30,30 @@ function ClickToPlaceRider({ onPlace }) {
   return null;
 }
 
+// Draws nothing. Glides the map to a spot whenever `focus` changes (used by the chat).
+function FlyToFocus({ focus }) {
+  const map = useMap();
+  useEffect(() => {
+    if (focus) {
+      map.flyTo([focus.lat, focus.lng], Math.max(map.getZoom(), 14), { duration: 0.8 });
+    }
+  }, [focus, map]);
+  return null;
+}
+
+function dotStyle(d, isBooked, isWinner) {
+  if (isBooked) return { color: AMBER, radius: 10, weight: 3, fillOpacity: 0.9 };
+  if (d.busy) return { color: GREY, radius: 5, weight: 1, fillOpacity: 0.7 };
+  if (isWinner) return { color: GREEN, radius: 8, weight: 1, fillOpacity: 0.8 };
+  return { color: BLUE, radius: 5, weight: 1, fillOpacity: 0.8 };
+}
+
 export default function MapView({
   drivers,
   rider,
   nearestIds,
+  bookedId,
+  focus,
   onPlaceRider,
   onDrivers,
   onNearest,
@@ -37,6 +61,7 @@ export default function MapView({
   onError,
 }) {
   const winners = drivers.filter((d) => nearestIds.has(d.driver_id));
+  const booked = drivers.find((d) => d.driver_id === bookedId);
 
   return (
     <MapContainer center={CENTER} zoom={13} className="map">
@@ -54,18 +79,23 @@ export default function MapView({
         onError={onError}
       />
       <ClickToPlaceRider onPlace={onPlaceRider} />
+      <FlyToFocus focus={focus} />
 
       {/* One dot per driver. The key tells React which dot is which, so it moves them. */}
       {drivers.map((d) => {
-        const isWinner = nearestIds.has(d.driver_id);
+        const isBooked = d.driver_id === bookedId;
+        const { color, radius, weight, fillOpacity } = dotStyle(d, isBooked, nearestIds.has(d.driver_id));
         return (
           <CircleMarker
             key={d.driver_id}
             center={[d.lat, d.lon]}
-            radius={isWinner ? 8 : 5}
-            pathOptions={{ color: isWinner ? GREEN : BLUE, weight: 1, fillOpacity: 0.8 }}
+            radius={radius}
+            pathOptions={{ color, weight, fillOpacity }}
           >
-            <Tooltip>{d.driver_id}</Tooltip>
+            <Tooltip>
+              {d.driver_id}
+              {isBooked ? " (your driver)" : d.busy ? " (busy)" : ""}
+            </Tooltip>
           </CircleMarker>
         );
       })}
@@ -81,6 +111,17 @@ export default function MapView({
             pathOptions={{ color: GREEN, weight: 2 }}
           />
         ))}
+
+      {/* A dashed amber line from the rider to the driver they booked. */}
+      {rider && booked && (
+        <Polyline
+          positions={[
+            [rider.lat, rider.lng],
+            [booked.lat, booked.lon],
+          ]}
+          pathOptions={{ color: AMBER, weight: 3, dashArray: "6 6" }}
+        />
+      )}
 
       {rider && (
         <Marker
