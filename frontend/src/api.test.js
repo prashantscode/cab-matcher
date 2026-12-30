@@ -91,3 +91,15 @@ describe("booking and chat calls", () => {
     expect(JSON.parse(options.body)).toEqual({ message: "3 nearest cabs to Rajwada" });
   });
 });
+
+describe("rate limiting", () => {
+  it("shows the server's 429 message so the person knows how long to wait", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false, status: 429,
+      json: async () => ({ detail: "Too many chat requests. Try again in 42 seconds." }),
+    }));
+    await expect(sendChat("hi")).rejects.toMatchObject({
+      status: 429, message: "Too many chat requests. Try again in 42 seconds.",
+    });
+  });
+});

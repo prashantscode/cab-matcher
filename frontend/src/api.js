@@ -18,7 +18,13 @@ async function request(method, path, { params, body } = {}) {
     throw new Error("Cannot reach the API. Is the server running, and does it allow this origin (CORS)?");
   }
   if (!res.ok) {
-    const err = new Error(`${path} returned ${res.status}`);
+    let message = `${path} returned ${res.status}`;
+    if (res.status === 429) {
+      // Rate limited: the server's message says how long to wait ("Try again in 42 seconds.").
+      const body = await res.json().catch(() => ({}));
+      message = body.detail ?? "Too many requests. Please wait a moment.";
+    }
+    const err = new Error(message);
     err.status = res.status; // the page uses this to show a friendlier message (404 = nobody free)
     throw err;
   }

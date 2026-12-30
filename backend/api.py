@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 import store
 from agent import RuleBasedModel, run_agent
 from gemini_model import DEFAULT_MODEL, GeminiModel
+from ratelimit import chat_rate_limit
 
 LAT_LIMIT = 85.05112878   # Redis geo can't store latitudes beyond this
 
@@ -219,7 +220,7 @@ class ChatResponse(BaseModel):
     pending_booking: Optional[PendingBooking] = None
 
 
-@app.post("/agent/chat", response_model=ChatResponse)
+@app.post("/agent/chat", response_model=ChatResponse, dependencies=[Depends(chat_rate_limit)])
 def agent_chat(req: ChatRequest, model=Depends(get_agent_model), tool_client=Depends(get_tool_client)):
     proposals = []
 
