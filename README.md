@@ -1,8 +1,93 @@
 # cab-matcher
 
-Building a nearest-driver matching system from scratch, one step at a time.
-Each stage is benchmarked against the previous one and checked for correctness
-against the brute-force baseline.
+**How do ride-hailing apps find the nearest free driver in milliseconds?** This project builds that
+system from scratch, one measured step at a time: a brute-force baseline, a grid index, Redis
+geo-search, a FastAPI service, load tests, a live React map, race-free bookings, and an LLM agent
+that can search and propose bookings.
+
+![Live map: drivers move, the 3 nearest turn green, a booked driver turns amber](docs/demo.gif)
+
+![A booking in progress, with the chat box](docs/booking.png)
+
+## What it does
+
+- **Finds the k nearest free drivers** to a rider among thousands of moving drivers.
+- **Books a driver** with no double booking, even when many riders ask at the same instant.
+- **Shows it live** on a React + Leaflet map: free, nearest, busy and booked drivers in different colours.
+- **Talks to an agent**: "book a cab from Palasia". The agent (Gemini, or a rule-based stand-in)
+  only *proposes* the booking. The page asks the person to confirm, and only that click books.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["React + Leaflet UI<br/>map, booking, chat"]
+    API["FastAPI<br/>validation, bookings"]
+    R[("Redis<br/>GEO index + busy keys")]
+    AG["Agent loop<br/>validated tools,<br/>human confirmation"]
+    LLM["Gemini or<br/>rule-based model"]
+    SIM["Driver simulator"]
+
+    UI -->|"GET /drivers, /nearest<br/>POST /bookings"| API
+    UI -->|"POST /agent/chat"| API
+    API --> R
+    API --> AG
+    AG -->|"tool calls over HTTP"| API
+    AG --> LLM
+    SIM -->|"GEOADD every second"| R
+```
+
+**Stack:** Python, FastAPI, Pydantic, Redis (GEO), React, Vite, Leaflet, Google Gemini API, pytest, Vitest.
+
+## Highlights
+
+| What | Result |
+|---|---|
+| Nearest driver among 100,000 | Brute force ~776 ms, grid ~10.5 ms, Redis ~4.9 ms (single runs on one laptop) |
+| Double booking | A test fires 40 simultaneous bookings at 5 drivers: exactly 5 succeed, all with different drivers |
+| Load test | Throughput flattens at about 87 requests/s on one laptop; latency then grows as Little's Law predicts |
+| Agent safety | Tool arguments are validated, unknown tools refused, steps capped, bookings need a human click |
+| Rate limiting | `/agent/chat` allows 10 requests a minute per client, then HTTP 429; the counter is a Redis key set by one atomic Lua script |
+| Tests | 120 backend and 10 frontend tests; the Gemini API is replaced by a fake server in tests |
+
+Timings come from one laptop (Windows, with Redis in WSL) and drifted about 2x between runs, so
+only large differences are meaningful. Details are in the build log below.
+
+## Quick start
+
+You need Python 3, Node and Redis 6.2 or newer (on Windows, use WSL for Redis). It was tested with
+Python 3.13 and 3.14 on Windows with Redis in WSL. Four terminals:
+
+1. **Redis:** `redis-server`
+2. **API:** `pip install -r requirements.txt`, then `cd backend` and `uvicorn api:app --port 8000`
+3. **Drivers:** `cd backend` and `python simulate.py 300`
+4. **UI:** `cd frontend`, `npm install`, `npm run dev`, then open http://localhost:5173
+
+Click the map, press "Book nearest driver", then "Complete trip". Without a Gemini key the chat
+uses the rule-based model, and the model name is shown in the chat title. To use Gemini, see
+"Day 11" under **Run it** below.
+
+## Known limits
+
+- The drivers are simulated, and there is no pickup or routing logic.
+- The map polls once a second. WebSockets would send only changes.
+- `/agent/chat` is rate limited per IP but has no login, so it is for local use only.
+- Repeating `POST /bookings` books again; a real service would use an idempotency key.
+- The place list for the agent is small (6 places in Indore, coordinates approximate).
+- Benchmarks are single-laptop runs, not production numbers.
+
+## Contents
+
+- [Build log](#build-log) (every stage, with measurements)
+- [API](#api)
+- [Bookings](#bookings-day-10), [Rate limiting](#rate-limiting-day-13) and [Agent](#agent-days-8-and-9)
+- [Run it](#run-it) (every stage, step by step)
+- [What I learned](#what-i-learned-so-far)
+- [Project layout](#project-layout) and [Roadmap](#roadmap)
+
+---
+
+# Build log
 
 ## Stages
 
@@ -19,6 +104,8 @@ against the brute-force baseline.
 | 9 | `backend/gemini_model.py`, `list_models.py`, `test_gemini_model.py` | A real LLM (Google Gemini) behind the same loop, with two tools and retries |
 | 10 | `backend/store.py`, `api.py`, `test_booking.py`, `test_agent_booking.py` | Bookings: atomic driver claim, busy drivers, agent booking with human confirmation |
 | 11 | `frontend/src/` (`ChatBox.jsx`, `Panel.jsx`, `MapView.jsx`, `App.jsx`), `POST /agent/chat` | React UI: book from the map, busy drivers in grey, a chat box where the agent can only propose a booking |
+| 12 | `README.md`, `LICENSE`, `.gitignore`, `docs/` | Portfolio polish: recruiter-style README, screenshots, demo GIF, MIT license |
+| 13 | `backend/ratelimit.py`, `test_ratelimit.py` | Rate limit on `/agent/chat`: Redis counter with an atomic Lua script, 429 and a friendly message |
 
 ## Results
 
@@ -88,7 +175,7 @@ benchmarks, and the two are not a fair comparison.
 | GET | `/bookings/{booking_id}` | Look up a booking |
 | POST | `/bookings/{booking_id}/complete` | Finish the trip and free the driver (409 if already finished) |
 | POST | `/bookings/{booking_id}/cancel` | Cancel and free the driver (409 if already finished) |
-| POST | `/agent/chat` | Send a sentence (`{"message":".."}`) to the agent. Returns the answer, the model used and a trace. A booking request comes back as `pending_booking` and is never booked here |
+| POST | `/agent/chat` | Send a sentence (`{"message":".."}`) to the agent. Returns the answer, the model used and a trace. A booking request comes back as `pending_booking` and is never booked here. Limited per client IP: `429` with a "try again in N seconds" message after 10 calls a minute |
 | GET | `/map/` | The Day 6 plain-HTML live map |
 
 Interactive docs are served at `/docs` when the server is running.
@@ -116,6 +203,27 @@ A booking gives a rider the nearest free driver and marks that driver busy.
 Known limits: the simulated drivers keep moving after a booking (there is no
 pickup logic), and repeating `POST /bookings` books again (a real service would
 use an idempotency key).
+
+## Rate limiting (Day 13)
+
+Every `/agent/chat` call can cost real LLM quota and the route has no login, so
+it is limited per client IP: 10 requests per 60 seconds, then HTTP `429` with a
+`Retry-After` header and a message saying how long to wait. The page shows that
+message in the chat.
+
+- **Fixed window in Redis.** Each caller gets a counter that lives for the
+  window. Each request adds 1, and above the limit the request is refused.
+- **Atomic.** "Add 1, and set the expiry if the counter is new" is one small Lua
+  script, so two simultaneous requests cannot leave a counter that never expires.
+  A test sends 40 requests from 20 threads and checks that exactly the allowed
+  number get in.
+- **Settings.** `CHAT_LIMIT` (default 10) and `CHAT_WINDOW_SECONDS` (default 60).
+- Only `/agent/chat` is limited. The code is in `backend/ratelimit.py`.
+
+Known limits: it counts per IP, which is not real authentication (behind a proxy
+many people can share one IP, and one person can change IP). A fixed window also
+allows a burst at the window edge. A sliding window avoids that at the cost of
+more Redis work.
 
 ## Agent (Days 8 and 9)
 
@@ -257,8 +365,8 @@ In the page: click the map, press "Book nearest driver" (your driver turns
 amber), then "Complete trip". In the chat try `book a cab from Palasia`: it
 shows Confirm and No thanks, and only Confirm books. The chat title shows which
 model answered. The agent calls the API on `127.0.0.1:8000`; set `CAB_API_URL`
-if you run it on another port. `/agent/chat` has no login or rate limit, so it
-is for local use only.
+if you run it on another port. `/agent/chat` is rate limited (Day 13) but has no
+login, so it is for local use only.
 
 Day 8, the agent (needs Redis, the API and some drivers from the simulator):
 
@@ -293,8 +401,8 @@ python agent_cli.py --llm "3 nearest cabs to Vijay Nagar"
 Tests (none of them need a key; Gemini is replaced by a fake server):
 
 ```
-cd backend && python -m pytest -q     # 115 tests
-cd frontend && npm test               # 9 tests
+cd backend && python -m pytest -q     # 120 tests
+cd frontend && npm test               # 10 tests
 ```
 
 Windows note: if `npm run dev` fails with an "Application Control policy has
@@ -356,11 +464,29 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
 - A CSS class name is global: my legend dot and the driver list both used
   `nearest`, so the list's margins pushed the dot out of line. Scope styles
   (`pre.nearest`) or use distinct names.
+- Protect the expensive endpoint. A counter per caller in Redis, created and
+  given its expiry in one Lua script, stops one client from burning LLM quota.
+  Tell the client how long to wait (429 and a message) instead of just failing.
 - CORS is enforced by the browser, not the server. A page on one origin can
   only read an API on another if the API names that origin, so the API uses an
   allowlist instead of `*`.
 
+## Project layout
+
+```
+day1_bruteforce.py   day2_grid.py   day3_redis.py     early experiments (Days 1 to 3) and their tests
+backend/
+  api.py             FastAPI app: drivers, nearest, bookings, agent chat
+  ratelimit.py       per-client rate limit (Redis counter + Lua script)
+  store.py           all Redis access: geo index, busy keys, bookings
+  agent.py           the agent loop, tools, validation, rule-based model
+  gemini_model.py    Gemini behind the same interface, with retries
+  simulate.py        moving drivers      seed.py, loadtest.py, measure.py: data and benchmarks
+  test_*.py          backend tests
+frontend/src/        React app: App, MapView, Panel, ChatBox, api.js
+```
+
 ## Roadmap
 
-- Day 12: polish for the portfolio (layout, screenshots, short demo)
-- Later: ETA-based matching
+- Next: ETA-based matching (road distance and speed instead of straight-line distance)
+- WebSockets instead of polling, real authentication, and a deployed demo
