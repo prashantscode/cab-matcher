@@ -27,7 +27,7 @@ export default function Panel({
 
       {nearest.length > 0 && (
         <pre className="nearest">
-          {nearest.map((d) => `${d.driver_id}  ${d.distance_km} km`).join("\n")}
+          {nearest.map((d) => `${d.driver_id}  ${d.distance_km} km  ${d.eta_min ?? "-"} min`).join("\n")}
         </pre>
       )}
 
@@ -40,7 +40,7 @@ export default function Panel({
       {booking && (
         <div className="booking">
           <div>
-            <strong>Booked {booking.driver_id}</strong> · {booking.distance_km} km away
+            <strong>Booked {booking.driver_id}</strong> · {booking.distance_km} km away{booking.eta_min != null && ` · arrives in ~${booking.eta_min} min`}
           </div>
           <small>Booking id: {booking.booking_id}</small>
           <div className="row">

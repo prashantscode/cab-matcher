@@ -48,7 +48,7 @@ flowchart LR
 | Load test | Throughput flattens at about 87 requests/s on one laptop; latency then grows as Little's Law predicts |
 | Agent safety | Tool arguments are validated, unknown tools refused, steps capped, bookings need a human click |
 | Rate limiting | `/agent/chat` allows 10 requests a minute per client, then HTTP 429; the counter is a Redis key set by one atomic Lua script |
-| Tests | 120 backend and 10 frontend tests; the Gemini API is replaced by a fake server in tests |
+| Tests | 133 backend and 12 frontend tests; the Gemini API is replaced by a fake server in tests |
 
 Timings come from one laptop (Windows, with Redis in WSL) and drifted about 2x between runs, so
 only large differences are meaningful. Details are in the build log below.
@@ -106,6 +106,7 @@ uses the rule-based model, and the model name is shown in the chat title. To use
 | 11 | `frontend/src/` (`ChatBox.jsx`, `Panel.jsx`, `MapView.jsx`, `App.jsx`), `POST /agent/chat` | React UI: book from the map, busy drivers in grey, a chat box where the agent can only propose a booking |
 | 12 | `README.md`, `LICENSE`, `.gitignore`, `docs/` | Portfolio polish: recruiter-style README, screenshots, demo GIF, MIT license |
 | 13 | `backend/ratelimit.py`, `test_ratelimit.py` | Rate limit on `/agent/chat`: Redis counter with an atomic Lua script, 429 and a friendly message |
+| 14 | `backend/eta.py`, `test_eta.py`, `store.py` | ETA-based matching: Redis finds the closest candidates, a travel-time model re-ranks them |
 
 ## Results
 
@@ -170,8 +171,8 @@ benchmarks, and the two are not a fair comparison.
 | GET | `/drivers/{driver_id}` | Where is this driver? |
 | DELETE | `/drivers/{driver_id}` | Driver goes offline |
 | GET | `/drivers?lat=..&lon=..&radius_km=..&limit=..` | Drivers inside a circle, nearest first, each with a `busy` flag (used by the map) |
-| GET | `/nearest?lat=..&lon=..&k=5` | The k nearest free drivers (add `&available_only=false` to include busy ones) |
-| POST | `/bookings` | Book the nearest free driver for a rider (`{"lat":..,"lon":..}`), 404 if nobody is free |
+| GET | `/nearest?lat=..&lon=..&k=5` | The k nearest free drivers (add `&available_only=false` to include busy ones, or `&sort=eta` to rank by estimated arrival time and get `eta_min`) |
+| POST | `/bookings` | Book the nearest free driver for a rider (`{"lat":..,"lon":..}`; add `?sort=eta` to book the soonest-arriving one), 404 if nobody is free |
 | GET | `/bookings/{booking_id}` | Look up a booking |
 | POST | `/bookings/{booking_id}/complete` | Finish the trip and free the driver (409 if already finished) |
 | POST | `/bookings/{booking_id}/cancel` | Cancel and free the driver (409 if already finished) |
@@ -224,6 +225,24 @@ Known limits: it counts per IP, which is not real authentication (behind a proxy
 many people can share one IP, and one person can change IP). A fixed window also
 allows a burst at the window edge. A sliding window avoids that at the cost of
 more Redis work.
+
+## ETA matching (Day 14)
+
+The closest driver in a straight line is not always the one who arrives first. With `sort=eta`
+(the page uses it) matching works in two stages, like real dispatch systems:
+
+1. **Find candidates cheaply.** Redis returns the 25 closest free drivers by straight-line distance.
+2. **Re-rank by ETA.** For only those 25, `backend/eta.py` estimates the travel time and the
+   list is sorted by it. Booking with `?sort=eta` claims the soonest driver with the same atomic
+   `SET NX` as before.
+
+The ETA is a simple model, not a routing engine: road distance is 1.3 x the straight line, and speed
+rises from 15 km/h at the city centre to 30 km/h at 5 km out. A test builds a case where a driver
+1.0 km away in the slow zone loses to one 1.15 km away in the faster zone. Swapping in a real
+router (OSRM, Google Routes) would only replace `eta_minutes`.
+
+Known limits: the speeds are made up, there is no live traffic or one-way streets, and a driver
+outside the closest 25 is never considered.
 
 ## Agent (Days 8 and 9)
 
@@ -401,8 +420,8 @@ python agent_cli.py --llm "3 nearest cabs to Vijay Nagar"
 Tests (none of them need a key; Gemini is replaced by a fake server):
 
 ```
-cd backend && python -m pytest -q     # 120 tests
-cd frontend && npm test               # 10 tests
+cd backend && python -m pytest -q     # 133 tests
+cd frontend && npm test               # 12 tests
 ```
 
 Windows note: if `npm run dev` fails with an "Application Control policy has
@@ -467,6 +486,9 @@ npm install -D @rolldown/binding-wasm32-wasi@<version> --force
 - Protect the expensive endpoint. A counter per caller in Redis, created and
   given its expiry in one Lua script, stops one client from burning LLM quota.
   Tell the client how long to wait (429 and a message) instead of just failing.
+- Split the problem in two. A cheap index finds a small set of candidates, and an
+  expensive model ranks only those. The ranking can change without touching the
+  index, and a straight-line "nearest" is not always the soonest to arrive.
 - CORS is enforced by the browser, not the server. A page on one origin can
   only read an API on another if the API names that origin, so the API uses an
   allowlist instead of `*`.
@@ -488,5 +510,5 @@ frontend/src/        React app: App, MapView, Panel, ChatBox, api.js
 
 ## Roadmap
 
-- Next: ETA-based matching (road distance and speed instead of straight-line distance)
-- WebSockets instead of polling, real authentication, and a deployed demo
+- Next: a deployed demo (so the repo can be tried without installing anything)
+- Later: WebSockets instead of polling, real authentication, and a real routing engine for ETAs

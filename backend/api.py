@@ -2,7 +2,7 @@ import os
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Literal, Optional
 
 import httpx
 import redis
@@ -51,6 +51,7 @@ class DriverLocation(Location):
 class NearbyDriver(BaseModel):
     driver_id: str
     distance_km: float
+    eta_min: Optional[float] = None     # only filled in when sort=eta
 
 
 class NearestResponse(BaseModel):
@@ -81,6 +82,7 @@ class Booking(BaseModel):
     rider_lon: float
     distance_km: float
     created_at: float
+    eta_min: Optional[float] = None
 
 
 BookingId = Annotated[str, PathParam(pattern=r"^[a-f0-9]{12}$")]
@@ -146,15 +148,22 @@ def nearest(
     lon: Annotated[float, Query(ge=-180, le=180)],
     k: Annotated[int, Query(ge=1, le=50)] = 5,
     available_only: bool = True,
+    sort: Literal["distance", "eta"] = "distance",
 ):
+    if sort == "eta":
+        drivers = [
+            NearbyDriver(driver_id=m, distance_km=round(d, 3), eta_min=round(e, 1))
+            for m, d, e in store.nearest_by_eta(lat, lon, k, available_only=available_only)
+        ]
+        return NearestResponse(lat=lat, lon=lon, k=k, found=len(drivers), drivers=drivers)
     results = store.nearest_available(lat, lon, k) if available_only else store.nearest(lat, lon, k)
     drivers = [NearbyDriver(driver_id=m, distance_km=round(d, 3)) for m, d in results]
     return NearestResponse(lat=lat, lon=lon, k=k, found=len(drivers), drivers=drivers)
 
 
 @app.post("/bookings", response_model=Booking, status_code=201)
-def create_booking(rider: Location):
-    booking = store.book(rider.lat, rider.lon)
+def create_booking(rider: Location, sort: Literal["distance", "eta"] = "distance"):
+    booking = store.book(rider.lat, rider.lon, sort=sort)
     if booking is None:
         raise HTTPException(status_code=404, detail="No drivers available")
     return Booking(**store.get_booking(booking["booking_id"]))

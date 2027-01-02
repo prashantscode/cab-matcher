@@ -103,3 +103,19 @@ describe("rate limiting", () => {
     });
   });
 });
+
+describe("ETA matching", () => {
+  it("asks the API for the soonest drivers by default", async () => {
+    const fake = mockFetch({ ok: true, json: async () => ({ drivers: [] }) });
+    await getNearest(22.7, 75.8);
+    expect(new URL(fake.mock.calls[0][0]).searchParams.get("sort")).toBe("eta");
+  });
+
+  it("books by ETA with a query parameter and the same JSON body", async () => {
+    const fake = mockFetch({ ok: true, json: async () => ({}) });
+    await createBooking(22.75, 75.89);
+    const [url, options] = fake.mock.calls[0];
+    expect(new URL(url).searchParams.get("sort")).toBe("eta");
+    expect(JSON.parse(options.body)).toEqual({ lat: 22.75, lon: 75.89 });
+  });
+});

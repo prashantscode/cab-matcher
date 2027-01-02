@@ -37,13 +37,13 @@ export function getDrivers(lat, lon, radiusKm, limit = 500) {
 }
 
 // The k nearest free drivers to a rider.
-export function getNearest(lat, lon, k = 3) {
-  return request("GET", "/nearest", { params: { lat, lon, k } });
+export function getNearest(lat, lon, k = 3, sort = "eta") {
+  return request("GET", "/nearest", { params: { lat, lon, k, sort } });
 }
 
 // Book the nearest free driver. The backend picks the driver atomically.
-export function createBooking(lat, lon) {
-  return request("POST", "/bookings", { body: { lat, lon } });
+export function createBooking(lat, lon, sort = "eta") {
+  return request("POST", "/bookings", { params: { sort }, body: { lat, lon } });
 }
 
 // Finish a booking: action is "complete" or "cancel". Either one frees the driver.
